@@ -2,14 +2,15 @@ import os,json,math,statistics as st,datetime as dt,urllib.request,urllib.parse,
 from pathlib import Path
 from zoneinfo import ZoneInfo
 P=Path(__file__).parent; TZ=ZoneInfo('Europe/Warsaw'); UTC=dt.timezone.utc
+BOOTSTRAP=False
 KEY=os.getenv('SPORTAPI_KEY'); usage={}; calls=0
 
 def api(path,**params):
  global calls
  if not KEY: raise RuntimeError('Brak SPORTAPI_KEY')
- if calls>=180 or any(isinstance(usage.get(k),int) and usage[k]<=10 for k in ('dayRemaining','monthRemaining')): raise RuntimeError('Limit ochronny API')
+ if calls>= (110 if BOOTSTRAP else 20) or any(isinstance(usage.get(k),int) and usage[k]<=10 for k in ('dayRemaining','monthRemaining')): raise RuntimeError('Limit ochronny API')
  calls+=1
- req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.0'})
+ req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.1'})
  with urllib.request.urlopen(req,timeout=30) as r:
   for k,h in [('dayRemaining','X-RateLimit-Remaining'),('monthRemaining','X-RateLimit-Month-Remaining')]:
    if r.headers.get(h):usage[k]=int(r.headers[h])
@@ -34,7 +35,7 @@ def predict(h,a,m,n,direct):
  lines=[]
  for i in range(max(0,math.floor(mean-45)),math.ceil(mean+45)+1):
   l=i+.5;p=max(1,min(99,round(100*(.5+.5*math.erf((l-mean)/(sd*math.sqrt(2)))))));lines.extend([dict(side='Under',line=l,p=p),dict(side='Over',line=l,p=100-p)])
- return dict(mean=mean,sd=round(sd,1),reliability='wysoka' if min(len(h),len(a))>=10 and min(len(h),len(a))==n else 'średnia' if min(len(h),len(a))>=8 else 'niska',lines=lines)
+ return dict(mean=mean,sd=round(sd,1),reliability='średnia' if min(len(h),len(a))>=8 else 'niska',lines=lines)
 def props(q):
  out=[]
  for side,l in [('Over',math.floor(q['mean']-3+1e-8)+.5),('Under',math.ceil(q['mean']+3-1e-8)+.5)]:out.append(dict(side=side,line=l,p=next(x['p'] for x in q['lines'] if x['side']==side and x['line']==l)))
@@ -53,7 +54,7 @@ def build(raw,old,leagues,now):
   if m['status']=='finished' and (m['id'] in archive or today-dt.timedelta(days=14)<=dt.date.fromisoformat(m['date'])):
    archive.setdefault(m['id'],dict(date=m['date'],league=m['league'],proposals={},actual={}))['actual']={'corners':sum(m['score'])}
   if not (today-dt.timedelta(days=14)<=dt.date.fromisoformat(m['date'])<=today+dt.timedelta(days=7)):continue
-  rr=by.get(m['slug'],[]);h=history(rr,m,m['home_id']);a=history(rr,m,m['away_id']);direct=history(rr,m);m['form']={m['home']:summary(h),m['away']:summary(a)};m['h2h']=summary(direct);m['predictions']={}
+  rr=by.get(m['slug'],[]);h=history(rr,m,m['home_id']);a=history(rr,m,m['away_id']);direct=history(rr,m);m['form']={m['home']:summary(h),m['away']:summary(a)};m['h2h']=summary(direct[:10]);m['predictions']={}
   if m['status']=='scheduled' and dt.datetime.fromisoformat(m['kickoff'])>now:
    for n in (5,10,15,20):
     q=predict(h,a,m,n,direct)
@@ -66,18 +67,25 @@ def build(raw,old,leagues,now):
   matches.append(m)
  return dict(updated=now.isoformat(),matches=matches,archive=archive,leagues=leagues,api=usage)
 def main():
+ global BOOTSTRAP
  now=dt.datetime.now(UTC);today=now.astimezone(TZ).date();cachefile=P/'history.json';old=json.loads((P/'data.json').read_text());cache=json.loads(cachefile.read_text());raw=cache.get('games',{});leagues=old.get('leagues',[])
- if not leagues or cache.get('leagueDay')!=str(today):
+ BOOTSTRAP=not raw
+ if not leagues or cache.get('leagueDay','')<str(today-dt.timedelta(days=7)):
   country={'USA':'USA','Australia':'Australia','Europe':'Europa','International':'Świat'};leagues=[dict(slug=l['slug'],name=l['name'],country=country.get(l.get('country'),l.get('country') or 'Pozostałe')) for l in api('leagues')];cache['leagueDay']=str(today)
  # initial history: 100 days, one request per date across all leagues; daily thereafter refresh recent results and next 7 days
- offsets=range(-100,8) if not raw else range(-7,8) if cache.get('fullDay')!=str(today) else range(-1,2)
+ offsets=range(-100,8) if not raw else range(-2,8) if cache.get('fullDay')!=str(today) else range(-1,2)
  for i in offsets:
   for g in api('games/date/'+str(today+dt.timedelta(days=i)),tz='Europe/Warsaw'):raw[str(g['id'])]=g
- for g in api('games/live'):raw[str(g['id'])]=g
+ # Date endpoints already include live status; avoid redundant live request.
+ usage['calls']=calls
  # keep history for recent model and archive settlement
  cutoff=(today-dt.timedelta(days=160)).isoformat();raw={k:g for k,g in raw.items() if g.get('start','')[:10]>=cutoff or k in old.get('archive',{}) and g.get('status') not in ('FT','AOT')}
  data=build(raw,old,leagues,now);cache['games']=raw;cache['fullDay']=str(today)
  for path,obj in [(cachefile,cache),(P/'data.json',data)]:
   tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(obj,ensure_ascii=False,separators=(',',':')));tmp.replace(path)
  print(f'API requests: {calls}; matches: {len(data["matches"])}; remaining: {usage}')
-if __name__=='__main__':main()
+if __name__=='__main__':
+ try:main()
+ except RuntimeError as e:
+  if str(e)=='Limit ochronny API':print('Limit ochronny API: zachowano poprzednie dane')
+  else:raise
