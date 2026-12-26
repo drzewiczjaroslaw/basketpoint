@@ -10,7 +10,7 @@ def api(path,**params):
  if not KEY: raise RuntimeError('Brak SPORTAPI_KEY')
  if calls>= (110 if BOOTSTRAP else 20) or any(isinstance(usage.get(k),int) and usage[k]<=10 for k in ('dayRemaining','monthRemaining')): raise RuntimeError('Limit ochronny API')
  calls+=1
- req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.1'})
+ req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.2'})
  with urllib.request.urlopen(req,timeout=30) as r:
   for k,h in [('dayRemaining','X-RateLimit-Remaining'),('monthRemaining','X-RateLimit-Month-Remaining')]:
    if r.headers.get(h):usage[k]=int(r.headers[h])
@@ -36,10 +36,27 @@ def predict(h,a,m,n,direct):
  for i in range(max(0,math.floor(mean-45)),math.ceil(mean+45)+1):
   l=i+.5;p=max(1,min(99,round(100*(.5+.5*math.erf((l-mean)/(sd*math.sqrt(2)))))));lines.extend([dict(side='Under',line=l,p=p),dict(side='Over',line=l,p=100-p)])
  return dict(mean=mean,sd=round(sd,1),reliability='średnia' if min(len(h),len(a))>=8 else 'niska',lines=lines)
-def props(q):
+def props(q,margin):
  out=[]
- for side,l in [('Over',math.floor(q['mean']-3+1e-8)+.5),('Under',math.ceil(q['mean']+3-1e-8)+.5)]:out.append(dict(side=side,line=l,p=next(x['p'] for x in q['lines'] if x['side']==side and x['line']==l)))
+ for side,l in [('Under',math.ceil(q['mean']+margin-.5-1e-8)+.5),('Over',math.floor(q['mean']-margin-.5+1e-8)+.5)]:
+  out.append(dict(side=side,line=l,p=next((x['p'] for x in q['lines'] if x['side']==side and x['line']==l),None)))
  return out
+
+def calibrate(archive,previous,now):
+ groups={}
+ for x in archive.values():
+  mean=x.get('proposal_means',{}).get('corners');actual=x.get('actual',{}).get('corners')
+  if isinstance(mean,(int,float)) and isinstance(actual,(int,float)) and x.get('captured'):
+   groups.setdefault(x['league'],[]).append(abs(actual-mean))
+ result=dict(previous)
+ for league,errors in groups.items():
+  count=len(errors);prior=previous.get(league,{});margin=prior.get('margin',10 if league=='NBA' else 7.5);changed=prior.get('changed')
+  if count>=200:
+   new=min(40,math.ceil(sorted(errors)[math.ceil(.70*count)-1]*2)/2)
+   if new!=margin or not changed:changed=now.date().isoformat()
+   margin=new
+  result[league]=dict(count=count,margin=margin,changed=changed)
+ return result
 def build(raw,old,leagues,now):
  rows=[]; countries={l['slug']:l['country'] for l in leagues}
  for g in raw.values():
@@ -51,6 +68,9 @@ def build(raw,old,leagues,now):
   if r['status']=='finished':by.setdefault(r['slug'],[]).append(r)
  archive=old.get('archive',{});matches=[];today=now.astimezone(TZ).date()
  for m in rows:
+  if m['status']=='finished' and m['id'] in archive:archive[m['id']]['actual']={'corners':sum(m['score'])}
+ calibration=calibrate(archive,old.get('calibration',{}),now)
+ for m in rows:
   if m['status']=='finished' and (m['id'] in archive or today-dt.timedelta(days=14)<=dt.date.fromisoformat(m['date'])):
    archive.setdefault(m['id'],dict(date=m['date'],league=m['league'],proposals={},actual={}))['actual']={'corners':sum(m['score'])}
   if not (today-dt.timedelta(days=14)<=dt.date.fromisoformat(m['date'])<=today+dt.timedelta(days=7)):continue
@@ -60,12 +80,12 @@ def build(raw,old,leagues,now):
     q=predict(h,a,m,n,direct)
     if q:m['predictions'][str(n)]={'corners':q}
    q=m['predictions'].get('10',{}).get('corners')
-   if q:archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q)},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
+   if q:archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q,calibration.get(m['league'],{}).get('margin',10 if m['league']=='NBA' else 7.5))},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
   else:
    prior=next((x for x in old.get('matches',[]) if x['id']==m['id']),None)
    if prior:m['predictions']=prior.get('predictions',{})
   matches.append(m)
- return dict(updated=now.isoformat(),matches=matches,archive=archive,leagues=leagues,api=usage)
+ return dict(updated=now.isoformat(),matches=matches,archive=archive,leagues=leagues,api=usage,calibration=calibration)
 def main():
  global BOOTSTRAP
  now=dt.datetime.now(UTC);today=now.astimezone(TZ).date();cachefile=P/'history.json';old=json.loads((P/'data.json').read_text());cache=json.loads(cachefile.read_text());raw=cache.get('games',{});leagues=old.get('leagues',[])
