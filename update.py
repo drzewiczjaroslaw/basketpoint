@@ -3,6 +3,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 P=Path(__file__).parent; TZ=ZoneInfo('Europe/Warsaw'); UTC=dt.timezone.utc
 BOOTSTRAP=False
+EUROPE_CATALOG=[('AL', 'Albania', 'Superliga'), ('AD', 'Andorra', 'Lliga nacional'), ('AM', 'Armenia', 'A League'), ('AT', 'Austria', 'Basketball Superliga'), ('AZ', 'Azerbaijan', 'Azerbaijan Basketball League'), ('BY', 'Belarus', 'Premier League'), ('BE', 'Belgium', 'BNXT League'), ('BA', 'Bosnia and Herzegovina', 'Prvenstvo BiH'), ('BG', 'Bulgaria', 'NBL'), ('HR', 'Croatia', 'Premijer liga'), ('CY', 'Cyprus', 'Division A'), ('CZ', 'Czech Republic', 'NBL'), ('DK', 'Denmark', 'Basketligaen'), ('EE', 'Estonia', 'Korvpalli Meistriliiga'), ('FI', 'Finland', 'Korisliiga'), ('FR', 'France', 'Betclic Élite'), ('GE', 'Georgia', 'Superliga'), ('DE', 'Germany', 'Basketball Bundesliga'), ('GR', 'Greece', 'Greek Basket League'), ('HU', 'Hungary', 'NB I/A'), ('IS', 'Iceland', 'Úrvalsdeild'), ('IE', 'Ireland', 'Super League'), ('IL', 'Israel', 'Premier League'), ('IT', 'Italy', 'Lega Basket Serie A'), ('XK', 'Kosovo', 'Superliga'), ('LV', 'Latvia', 'LBL'), ('LT', 'Lithuania', 'LKL'), ('LU', 'Luxembourg', 'LBBL'), ('MT', 'Malta', 'Division 1'), ('MD', 'Moldova', 'National Championship'), ('ME', 'Montenegro', 'Prva A Liga'), ('NL', 'Netherlands', 'BNXT League'), ('MK', 'North Macedonia', 'Prva Liga'), ('NO', 'Norway', 'BLNO'), ('PL', 'Poland', 'ORLEN Basket Liga'), ('PT', 'Portugal', 'Liga Portuguesa de Basquetebol'), ('RO', 'Romania', 'Liga Națională'), ('RU', 'Russia', 'VTB United League'), ('SM', 'San Marino', 'Campionato nazionale'), ('RS', 'Serbia', 'KLS'), ('SK', 'Slovakia', 'Extraliga'), ('SI', 'Slovenia', 'Liga Nova KBM'), ('ES', 'Spain', 'Liga ACB'), ('SE', 'Sweden', 'SBL'), ('CH', 'Switzerland', 'SBL'), ('TR', 'Turkey', 'Basketbol Süper Ligi'), ('UA', 'Ukraine', 'SuperLeague'), ('GB', 'United Kingdom', 'Super League Basketball')]
+def league_catalog(leagues):
+ result=[l for l in leagues if not l.get('placeholder')]
+ for code,country,name in EUROPE_CATALOG:
+  # Keep provider leagues unchanged; add an informational entry when exact coverage is unknown.
+  if any(l.get('country')==country and name.casefold() in l.get('name','').casefold() for l in result):continue
+  label=name if code=='PL' else f'{name} ({country})'
+  if any(l['name']==label for l in result):continue
+  result.append(dict(slug='catalog-'+code.lower(),name=label,country=country,placeholder=True))
+ return result
+
 KEY=os.getenv('SPORTAPI_KEY'); usage={}; calls=0
 
 def api(path,**params):
@@ -10,7 +21,7 @@ def api(path,**params):
  if not KEY: raise RuntimeError('Brak SPORTAPI_KEY')
  if calls>= (110 if BOOTSTRAP else 20) or any(isinstance(usage.get(k),int) and usage[k]<=10 for k in ('dayRemaining','monthRemaining')): raise RuntimeError('Limit ochronny API')
  calls+=1
- req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.2'})
+ req=urllib.request.Request('https://sportapi.ai/api/basketball/'+path+('?' + urllib.parse.urlencode(params) if params else ''),headers={'X-Api-Key':KEY,'User-Agent':'BasketPoint/1.8'})
  with urllib.request.urlopen(req,timeout=30) as r:
   for k,h in [('dayRemaining','X-RateLimit-Remaining'),('monthRemaining','X-RateLimit-Month-Remaining')]:
    if r.headers.get(h):usage[k]=int(r.headers[h])
@@ -51,14 +62,17 @@ def calibrate(archive,previous,now):
  result=dict(previous)
  for league,errors in groups.items():
   count=len(errors);prior=previous.get(league,{});margin=prior.get('margin',10 if league=='NBA' else 7.5);changed=prior.get('changed')
-  if count>=200:
-   new=min(40,math.ceil(sorted(errors)[math.ceil(.70*count)-1]*2)/2)
+  last=prior.get('calibrated_count',0)
+  milestone=100+50*((count-100)//50) if count>=100 else 0
+  if milestone>last:
+   target=min(40,math.ceil(sorted(errors)[math.ceil(.70*count)-1]*2)/2)
+   new=max(0,min(40,margin+max(-2,min(2,target-margin))))
    if new!=margin or not changed:changed=now.date().isoformat()
-   margin=new
-  result[league]=dict(count=count,margin=margin,changed=changed)
+   margin=new;last=milestone
+  result[league]=dict(count=count,margin=margin,changed=changed,calibrated_count=last)
  return result
 def build(raw,old,leagues,now):
- rows=[]; countries={l['slug']:l['country'] for l in leagues}
+ rows=[]; countries={l['slug']:l['country'] for l in leagues if not l.get('placeholder')}
  for g in raw.values():
   try:
    m=parse(g);m['country']=countries.get(m['slug'],'Pozostałe');rows.append(m)
@@ -80,7 +94,7 @@ def build(raw,old,leagues,now):
     q=predict(h,a,m,n,direct)
     if q:m['predictions'][str(n)]={'corners':q}
    q=m['predictions'].get('10',{}).get('corners')
-   if q:archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q,calibration.get(m['league'],{}).get('margin',10 if m['league']=='NBA' else 7.5))},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
+   if q and not archive.get(m['id'],{}).get('captured'):archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q,calibration.get(m['league'],{}).get('margin',10 if m['league']=='NBA' else 7.5))},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
   else:
    prior=next((x for x in old.get('matches',[]) if x['id']==m['id']),None)
    if prior:m['predictions']=prior.get('predictions',{})
@@ -100,7 +114,7 @@ def main():
  usage['calls']=calls
  # keep history for recent model and archive settlement
  cutoff=(today-dt.timedelta(days=160)).isoformat();raw={k:g for k,g in raw.items() if g.get('start','')[:10]>=cutoff or k in old.get('archive',{}) and g.get('status') not in ('FT','AOT')}
- data=build(raw,old,leagues,now);cache['games']=raw;cache['fullDay']=str(today)
+ data=build(raw,old,league_catalog(leagues),now);cache['games']=raw;cache['fullDay']=str(today)
  for path,obj in [(cachefile,cache),(P/'data.json',data)]:
   tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(obj,ensure_ascii=False,separators=(',',':')));tmp.replace(path)
  print(f'API requests: {calls}; matches: {len(data["matches"])}; remaining: {usage}')
