@@ -42,14 +42,15 @@ def predict(h,a,m,n,direct):
   pairs=[(r['score'] if r['home_id']==team else r['score'][::-1],r['home_id']==team) for r in rows];w=[(i+1)*(1.5 if loc==home else 1) for i,(_,loc) in enumerate(pairs)];return sum(x[0][idx]*v for x,v in zip(pairs,w))/sum(w)
  hi,ai=m['home_id'],m['away_id'];mean=(avg(h,hi,0,True)+avg(a,ai,1,False)+avg(a,ai,0,False)+avg(h,hi,1,True))/2
  if len(direct)>=3:mean=.93*mean+.07*st.mean(sum(r['score']) for r in direct[:5])
+ # Rest and venue are derived from existing results, without extra API calls.
  mean=round(mean,1);vals=[sum(r['score']) for r in {r['id']:r for r in h+a}.values()];sd=max(10,st.stdev(vals));lo=math.floor(mean-3+1e-8)+.5;up=math.ceil(mean+3-1e-8)+.5
  lines=[]
  for i in range(max(0,math.floor(mean-45)),math.ceil(mean+45)+1):
   l=i+.5;p=max(1,min(99,round(100*(.5+.5*math.erf((l-mean)/(sd*math.sqrt(2)))))));lines.extend([dict(side='Under',line=l,p=p),dict(side='Over',line=l,p=100-p)])
- return dict(mean=mean,sd=round(sd,1),reliability='średnia' if min(len(h),len(a))>=8 else 'niska',lines=lines)
+ return dict(mean=mean,sd=round(sd,1),sample=min(len(h),len(a)),reliability='średnia' if min(len(h),len(a))>=8 else 'niska',lines=lines)
 def props(q,margin):
  out=[]
- for side,l in [('Under',math.ceil(q['mean']+margin-.5-1e-8)+.5),('Over',math.floor(q['mean']-margin-.5+1e-8)+.5)]:
+ for side,l in [('Under',math.ceil(q['mean']+(margin.get('Under',7.5) if isinstance(margin,dict) else margin)-.5-1e-8)+.5),('Over',math.floor(q['mean']-(margin.get('Over',7.5) if isinstance(margin,dict) else margin)-.5+1e-8)+.5)]:
   out.append(dict(side=side,line=l,p=next((x['p'] for x in q['lines'] if x['side']==side and x['line']==l),None)))
  return out
 
@@ -71,6 +72,41 @@ def calibrate(archive,previous,now):
    margin=new;last=milestone
   result[league]=dict(count=count,margin=margin,changed=changed,calibrated_count=last)
  return result
+def model_quality(archive):
+ groups={}
+ for x in archive.values():
+  mean=x.get('proposal_means',{}).get('corners'); actual=x.get('actual',{}).get('corners')
+  if x.get('captured') and isinstance(mean,(int,float)) and isinstance(actual,(int,float)):
+   groups.setdefault(x['league'],[]).append((x['date'],x['captured'],actual-mean))
+ out={}
+ for league,rows in groups.items():
+  rows.sort(); errors=[r[2] for r in rows]; n=len(errors); cut=100+50*((n-100)//50) if n>=100 else 0
+  # Reserve newest 20% of each milestone for chronological validation.
+  train=errors[:int(cut*.8)]; test=errors[int(cut*.8):cut]
+  bias=max(-8,min(8,st.mean(train))) if train else 0
+  if test and st.mean(abs(e-bias) for e in test)>=st.mean(abs(e) for e in test):bias=0
+  residual=[e-bias for e in train]
+  def quant(v):return max(0,sorted(v)[math.ceil(.70*len(v))-1]) if v else 0
+  out[league]=dict(count=n,mae=round(st.mean(map(abs,errors)),1),bias=round(st.mean(errors),1),correction=round(bias,1),under=round(quant(residual),1),over=round(quant([-e for e in residual]),1),milestone=cut,validation=len(test),error_sd=round(st.stdev(residual),1) if len(residual)>1 else 0)
+ return out
+
+def adjust(q,m,h,a,quality):
+ z=quality.get(m['league'],{}); q['mean']=round(q['mean']+z.get('correction',0),1)
+ sd=q['sd']; sd=max(10, .65*sd+.35*z['error_sd']) if z.get('milestone') else sd
+ q['sd']=round(sd,1)
+ q['reliability']='wysoka' if q['sample']>=10 and z.get('milestone') and sd<=18 else 'średnia' if q['sample']>=8 else 'niska'
+ q['rest_days']=[round((dt.datetime.fromisoformat(m['kickoff'])-dt.datetime.fromisoformat(r[0]['kickoff'])).total_seconds()/86400,1) if r else None for r in (h,a)]
+ if any(v is not None and v<1.5 for v in q['rest_days']):
+  sd*=1.1; q['reliability']='średnia' if q['reliability']=='wysoka' else q['reliability']
+ q['sd']=round(sd,1)
+ base=10 if m['league']=='NBA' else 7.5
+ q['margins185']={side:round(max(3,min(40,.5*base+.5*max(.52*sd,z.get(side.lower(),0))))*2)/2 for side in ('Under','Over')}
+ q['lines']=[]
+ for i in range(max(0,math.floor(q['mean']-max(45,3*sd))),math.ceil(q['mean']+max(45,3*sd))+1):
+  l=i+.5; prob=max(1,min(99,round(100*(.5+.5*math.erf((l-q['mean'])/(sd*math.sqrt(2)))))))
+  q['lines'].extend([dict(side='Under',line=l,p=prob),dict(side='Over',line=l,p=100-prob)])
+ return q
+
 def build(raw,old,leagues,now):
  rows=[]; countries={l['slug']:l['country'] for l in leagues if not l.get('placeholder')}
  for g in raw.values():
@@ -84,6 +120,7 @@ def build(raw,old,leagues,now):
  for m in rows:
   if m['status']=='finished' and m['id'] in archive:archive[m['id']]['actual']={'corners':sum(m['score'])}
  calibration=calibrate(archive,old.get('calibration',{}),now)
+ quality=model_quality(archive)
  for m in rows:
   if m['status']=='finished' and (m['id'] in archive or today-dt.timedelta(days=14)<=dt.date.fromisoformat(m['date'])):
    archive.setdefault(m['id'],dict(date=m['date'],league=m['league'],proposals={},actual={}))['actual']={'corners':sum(m['score'])}
@@ -92,14 +129,14 @@ def build(raw,old,leagues,now):
   if m['status']=='scheduled' and dt.datetime.fromisoformat(m['kickoff'])>now:
    for n in (5,10,15,20):
     q=predict(h,a,m,n,direct)
-    if q:m['predictions'][str(n)]={'corners':q}
+    if q:m['predictions'][str(n)]={'corners':adjust(q,m,h,a,quality)}
    q=m['predictions'].get('10',{}).get('corners')
-   if q and not archive.get(m['id'],{}).get('captured'):archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q,calibration.get(m['league'],{}).get('margin',10 if m['league']=='NBA' else 7.5))},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
+   if q and not archive.get(m['id'],{}).get('captured'):archive[m['id']]=dict(date=m['date'],league=m['league'],proposals={'corners':props(q,q['margins185'])},proposal_means={'corners':q['mean']},actual={},captured=now.isoformat())
   else:
    prior=next((x for x in old.get('matches',[]) if x['id']==m['id']),None)
    if prior:m['predictions']=prior.get('predictions',{})
   matches.append(m)
- return dict(updated=now.isoformat(),matches=matches,archive=archive,leagues=leagues,api=usage,calibration=calibration)
+ return dict(updated=now.isoformat(),matches=matches,archive=archive,leagues=leagues,api=usage,calibration=calibration,quality185=quality)
 def main():
  global BOOTSTRAP
  now=dt.datetime.now(UTC);today=now.astimezone(TZ).date();cachefile=P/'history.json';old=json.loads((P/'data.json').read_text());cache=json.loads(cachefile.read_text());raw=cache.get('games',{});leagues=old.get('leagues',[])
